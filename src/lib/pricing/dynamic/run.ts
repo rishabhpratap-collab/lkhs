@@ -48,6 +48,8 @@ export type RunSummary = {
   unchanged: number;
   locked: number;
   booked: number;
+  /** Nights skipped because an approval or rejection still stands. */
+  held: number;
   /** Limits and config each property was priced with, for reproduction. */
   settings: Record<string, { limits: PricingLimits; config: unknown }>;
 };
@@ -103,14 +105,14 @@ async function priceAll(runId: string, asOf: Date, horizonEnd: Date, propertyIds
   });
 
   const summary: RunSummary = {
-    properties: properties.length, nights: 0, pending: 0, unchanged: 0, locked: 0, booked: 0, settings: {},
+    properties: properties.length, nights: 0, pending: 0, unchanged: 0, locked: 0, booked: 0, held: 0, settings: {},
   };
   if (properties.length === 0) return summary;
 
   const historyStart = addDays(asOf, -PACE_HISTORY_DAYS);
   const ids = properties.map((p) => p.id);
 
-  const [operatingUnits, inventory, locks, events, competitorRates] = await Promise.all([
+  const [operatingUnits, inventory, locks, events, competitorRates, current] = await Promise.all([
     db.unit.count({ where: { property: { excludeFromBackOffice: false, status: "ACTIVE" } } }),
     db.inventoryNight.findMany({
       where: { date: { gte: historyStart, lte: addDays(horizonEnd, 3) }, ...onOperatingUnit },
@@ -138,7 +140,25 @@ async function priceAll(runId: string, asOf: Date, horizonEnd: Date, propertyIds
       },
       select: { competitorId: true, stayDate: true, observedOn: true, price: true, competitor: { select: { maxGuests: true } } },
     }),
+    // The recommendation currently standing for each night, newest first.
+    db.priceRecommendation.findMany({
+      where: { propertyId: { in: ids }, date: { gte: asOf, lte: horizonEnd }, status: { not: "SUPERSEDED" } },
+      orderBy: { createdAt: "desc" },
+      select: {
+        propertyId: true,
+        date: true,
+        status: true,
+        recommendedPrice: true,
+        _count: { select: { history: true } },
+      },
+    }),
   ]);
+
+  const standing = new Map<string, (typeof current)[number]>();
+  for (const r of current) {
+    const key = `${r.propertyId}:${toISODate(r.date)}`;
+    if (!standing.has(key)) standing.set(key, r);
+  }
 
   // Every unavailable night (booked or blocked), by property.
   const unavailable = new Set(inventory.map((n) => `${n.unit.propertyId}:${toISODate(n.date)}`));
@@ -220,6 +240,20 @@ async function priceAll(runId: string, asOf: Date, horizonEnd: Date, propertyIds
       const result = evaluate(input);
       const status = statusFor(result, input.currentPrice);
       summary.nights++;
+
+      // Respect decisions people have made. An approval waiting to be
+      // published stands until it's published or undone; a rejected price
+      // isn't asked about again unless the recommendation changes.
+      const prior = standing.get(`${property.id}:${date}`);
+      if (
+        status === "PENDING" && prior && (
+          (prior.status === "APPROVED" && prior._count.history === 0) ||
+          (prior.status === "REJECTED" && Number(prior.recommendedPrice) === result.recommendedPrice)
+        )
+      ) {
+        summary.held++;
+        continue;
+      }
       if (status === "PENDING") summary.pending++;
       else if (status === "UNCHANGED") summary.unchanged++;
       else if (status === "LOCKED") summary.locked++;

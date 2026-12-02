@@ -1,11 +1,12 @@
 import Link from "next/link";
 import { AdminPage, PageHeader } from "@/components/admin/page-header";
 import { PricingCalendar } from "@/components/admin/pricing/pricing-calendar";
+import { PricingLocks } from "@/components/admin/pricing/pricing-locks";
 import { PricingNav } from "@/components/admin/pricing/pricing-nav";
 import { RunPricingButton } from "@/components/admin/pricing/run-pricing-button";
 import { Button } from "@/components/ui/button";
 import { requirePortfolioAccess } from "@/lib/auth/guards";
-import { INVENTORY_ROLES } from "@/lib/auth/roles";
+import { can, INVENTORY_ROLES, PRICE_APPROVE_ROLES } from "@/lib/auth/roles";
 import { formatDateTime } from "@/lib/format";
 import { getPricingCalendar, getPricingProperties } from "@/lib/pricing/dynamic/queries";
 
@@ -16,7 +17,8 @@ export default async function PricingCalendarPage({
 }: {
   searchParams: Promise<{ property?: string; month?: string }>;
 }) {
-  await requirePortfolioAccess(INVENTORY_ROLES);
+  const { user } = await requirePortfolioAccess(INVENTORY_ROLES);
+  const canApprove = can(user.role, PRICE_APPROVE_ROLES);
   const params = await searchParams;
   const properties = await getPricingProperties();
 
@@ -40,9 +42,9 @@ export default async function PricingCalendarPage({
       <PricingNav propertyId={chosen?.id} />
 
       <p className="mt-5 rounded-lg border border-chart-3/25 bg-chart-3/8 p-4 text-sm text-muted-foreground">
-        Recommendation-only mode. Prices are calculated every night at 3 am,
-        but none are published to the website or booking sites yet. Approving
-        and publishing come next.
+        Recommendation-only mode. Prices are calculated every night at 3 am and
+        can be approved here, but approved prices aren&apos;t published to the
+        website or booking sites yet - publishing is switched on separately.
         {data?.lastRun && (
           <span className="mt-1 block text-xs">
             Last calculated {formatDateTime(data.lastRun.startedAt)}
@@ -66,7 +68,16 @@ export default async function PricingCalendarPage({
             </Button>
           </div>
         ) : (
-          <PricingCalendar data={data} month={month} properties={properties} />
+          <div className="space-y-5">
+            <PricingCalendar data={data} month={month} properties={properties} canApprove={canApprove} />
+            <PricingLocks
+              propertyId={data.property.id}
+              locks={data.locks}
+              asOf={data.asOf}
+              lastDate={data.days[data.days.length - 1].date}
+              canEdit={canApprove}
+            />
+          </div>
         )}
       </div>
     </AdminPage>

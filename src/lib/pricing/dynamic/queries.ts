@@ -54,7 +54,22 @@ export type PricingDay = {
     status: RecommendationStatus;
     createdAt: string;
     factors: CalendarFactors;
+    decidedPrice: number | null;
+    decidedBy: string | null;
+    decidedAt: string | null;
+    /** Already sent (or queued) to a channel - undo no longer applies. */
+    published: boolean;
   } | null;
+  lock: { id: string; price: number | null; reason: string | null } | null;
+};
+
+export type ActiveLock = {
+  id: string;
+  startDate: string;
+  endDate: string;
+  price: number | null;
+  reason: string | null;
+  createdBy: string | null;
 };
 
 /**
@@ -65,7 +80,7 @@ export async function getPricingCalendar(propertyId: string) {
   const asOf = todayInZone();
   const end = addDays(asOf, HORIZON_DAYS - 1);
 
-  const [property, recs, nights, lastRun] = await Promise.all([
+  const [property, recs, nights, lastRun, locks] = await Promise.all([
     db.property.findUnique({
       where: { id: propertyId },
       include: {
@@ -78,12 +93,18 @@ export async function getPricingCalendar(propertyId: string) {
     db.priceRecommendation.findMany({
       where: { propertyId, date: { gte: asOf, lte: end }, status: { not: "SUPERSEDED" } },
       orderBy: { createdAt: "desc" },
+      include: { decidedBy: { select: { name: true } }, _count: { select: { history: true } } },
     }),
     db.inventoryNight.findMany({
       where: { unit: { propertyId }, date: { gte: asOf, lte: end } },
       select: { date: true },
     }),
     db.pricingRun.findFirst({ orderBy: { startedAt: "desc" } }),
+    db.priceLock.findMany({
+      where: { propertyId, releasedAt: null, endDate: { gte: asOf } },
+      orderBy: { startDate: "asc" },
+      include: { createdBy: { select: { name: true } } },
+    }),
   ]);
   if (!property) return null;
 
@@ -100,6 +121,8 @@ export async function getPricingCalendar(propertyId: string) {
   for (let i = 0; i < HORIZON_DAYS; i++) {
     const date = toISODate(addDays(asOf, i));
     const r = latest.get(date);
+    const night = addDays(asOf, i);
+    const lock = locks.find((l) => l.startDate <= night && l.endDate >= night);
     days.push({
       date,
       livePrice: live.get(date) ?? Number(property.basePrice),
@@ -115,8 +138,13 @@ export async function getPricingCalendar(propertyId: string) {
             status: r.status,
             createdAt: r.createdAt.toISOString(),
             factors: r.factors as unknown as CalendarFactors,
+            decidedPrice: r.decidedPrice === null ? null : Number(r.decidedPrice),
+            decidedBy: r.decidedBy?.name ?? null,
+            decidedAt: r.decidedAt?.toISOString() ?? null,
+            published: r._count.history > 0,
           }
         : null,
+      lock: lock ? { id: lock.id, price: lock.price === null ? null : Number(lock.price), reason: lock.reason } : null,
     });
   }
 
@@ -131,6 +159,14 @@ export async function getPricingCalendar(propertyId: string) {
     },
     asOf: toISODate(asOf),
     days,
+    locks: locks.map((l): ActiveLock => ({
+      id: l.id,
+      startDate: toISODate(l.startDate),
+      endDate: toISODate(l.endDate),
+      price: l.price === null ? null : Number(l.price),
+      reason: l.reason,
+      createdBy: l.createdBy?.name ?? null,
+    })),
     lastRun: lastRun
       ? {
           status: lastRun.status,
@@ -143,3 +179,101 @@ export async function getPricingCalendar(propertyId: string) {
 }
 
 export type PricingCalendarData = NonNullable<Awaited<ReturnType<typeof getPricingCalendar>>>;
+
+export type HistoryEntry = {
+  id: string;
+  at: string;
+  who: string;
+  kind: "DECISION" | "LOCK" | "UNLOCK";
+  action: string;
+  property: string;
+  propertyId: string;
+  nights: string;
+  livePrice: number | null;
+  recommendedPrice: number | null;
+  price: number | null;
+  note: string | null;
+  publishStatus: string | null;
+};
+
+/**
+ * Every approval decision and lock change, newest first - the audit trail
+ * for pricing. Rows here are never edited, so this is a faithful record.
+ */
+export async function getPricingHistory(propertyId?: string, take = 200): Promise<HistoryEntry[]> {
+  const [decisions, locks] = await Promise.all([
+    db.priceDecision.findMany({
+      where: propertyId ? { recommendation: { propertyId } } : {},
+      orderBy: { createdAt: "desc" },
+      take,
+      include: {
+        recommendation: {
+          select: {
+            date: true,
+            propertyId: true,
+            currentPrice: true,
+            recommendedPrice: true,
+            property: { select: { name: true } },
+            history: { orderBy: { createdAt: "desc" }, take: 1, select: { publishStatus: true } },
+          },
+        },
+      },
+    }),
+    db.priceLock.findMany({
+      where: propertyId ? { propertyId } : {},
+      orderBy: { createdAt: "desc" },
+      take,
+      include: {
+        property: { select: { name: true } },
+        createdBy: { select: { name: true } },
+        releasedBy: { select: { name: true } },
+      },
+    }),
+  ]);
+
+  const entries: HistoryEntry[] = decisions.map((d) => ({
+    id: d.id,
+    at: d.createdAt.toISOString(),
+    who: d.userName,
+    kind: "DECISION",
+    action: d.action,
+    property: d.recommendation.property.name,
+    propertyId: d.recommendation.propertyId,
+    nights: toISODate(d.recommendation.date),
+    livePrice: Number(d.recommendation.currentPrice),
+    recommendedPrice: Number(d.recommendation.recommendedPrice),
+    price: d.price === null ? null : Number(d.price),
+    note: d.note,
+    publishStatus: d.recommendation.history[0]?.publishStatus ?? null,
+  }));
+
+  for (const l of locks) {
+    const nights = l.startDate.getTime() === l.endDate.getTime()
+      ? toISODate(l.startDate)
+      : `${toISODate(l.startDate)} to ${toISODate(l.endDate)}`;
+    const base = {
+      kind: "LOCK" as const,
+      property: l.property.name,
+      propertyId: l.propertyId,
+      nights,
+      livePrice: null,
+      recommendedPrice: null,
+      price: l.price === null ? null : Number(l.price),
+      note: l.reason,
+      publishStatus: null,
+    };
+    entries.push({ ...base, id: `${l.id}:lock`, at: l.createdAt.toISOString(), who: l.createdBy?.name ?? "Unknown", action: "LOCK" });
+    if (l.releasedAt) {
+      entries.push({
+        ...base,
+        kind: "UNLOCK",
+        id: `${l.id}:unlock`,
+        at: l.releasedAt.toISOString(),
+        who: l.releasedBy?.name ?? "Unknown",
+        action: "UNLOCK",
+      });
+    }
+  }
+
+  return entries.sort((a, b) => (a.at < b.at ? 1 : -1)).slice(0, take);
+}
