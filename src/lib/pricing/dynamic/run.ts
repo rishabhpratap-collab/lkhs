@@ -277,9 +277,16 @@ async function priceAll(runId: string, asOf: Date, horizonEnd: Date, propertyIds
   }
 
   await db.$transaction([
-    // A fresh run replaces anything nobody has acted on yet. Decided rows stay.
+    // A fresh run replaces everything nobody has decided on - pending
+    // prices and the "no change / booked / locked" markers alike - so each
+    // night has one standing recommendation. Approved and rejected rows stay;
+    // superseded rows are kept as history, never deleted.
     db.priceRecommendation.updateMany({
-      where: { propertyId: { in: ids }, status: "PENDING", date: { gte: asOf, lte: horizonEnd } },
+      where: {
+        propertyId: { in: ids },
+        status: { in: ["PENDING", "UNCHANGED", "BOOKED", "LOCKED"] },
+        date: { gte: asOf, lte: horizonEnd },
+      },
       data: { status: "SUPERSEDED" },
     }),
     db.priceRecommendation.createMany({ data: rows }),

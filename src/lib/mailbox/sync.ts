@@ -9,6 +9,7 @@ import { extractBookingInfo, type ExtractedBookingInfo } from "@/lib/mailbox/ext
 import { matchPropertyByHint } from "@/lib/mailbox/match-property";
 import { decrypt } from "@/lib/mailbox/crypto";
 import { postBookingFinancials } from "@/lib/booking/create-reservation";
+import { enqueuePricingRecalc } from "@/lib/queue";
 
 /**
  * Booking money posted automatically (revenue, commission, fees) carries no
@@ -350,6 +351,7 @@ export async function upsertBookingFromEmail(args: {
       db.transaction.deleteMany({ where: { reservationId: existing.id, ...AUTO_POSTED } }),
     ]);
     await recordProcessed(args, existing.id, null);
+    await enqueuePricingRecalc("OTA cancellation");
     await alertTeam({
       type: "NEW_BOOKING",
       title: `${label} reservation cancelled`,
@@ -472,6 +474,7 @@ export async function upsertBookingFromEmail(args: {
         await repostBookingFinancials(tx, updated);
       });
       await recordProcessed(args, existing.id, null);
+      await enqueuePricingRecalc("OTA booking changed");
     } else {
       const created = await db.$transaction(async (tx) => {
         const reservation = await tx.reservation.create({
@@ -514,6 +517,7 @@ export async function upsertBookingFromEmail(args: {
         return reservation;
       });
       await recordProcessed(args, created.id, null);
+      await enqueuePricingRecalc("OTA booking");
       await alertTeam({
         type: "NEW_BOOKING",
         title: `New ${label} booking`,

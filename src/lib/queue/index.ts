@@ -127,6 +127,36 @@ export async function enqueueReservationExpiry(job: ReservationExpiryJob) {
   );
 }
 
+const PRICING_RECALC_DELAY_MS = 2 * 60_000;
+
+/**
+ * A booking was made, changed or cancelled. Occupancy and pace move for the
+ * whole portfolio, so every enabled property is recalculated - once: the
+ * fixed job id means a burst of bookings within the delay collapses into a
+ * single run. Recommendations only; nothing is published.
+ */
+export async function enqueuePricingRecalc(reason: string) {
+  const queue = getQueue(QUEUE_NAMES.pricingRecalc);
+  if (!queue) return null;
+  return withEnqueueTimeout(
+    `pricing-recalc(${reason})`,
+    queue.add(
+      "booking-change",
+      { reason },
+      {
+        jobId: "booking-change",
+        delay: PRICING_RECALC_DELAY_MS,
+        // Removed either way so the id is free for the next booking; a
+        // failed run is still recorded on its PricingRun row.
+        removeOnComplete: true,
+        removeOnFail: true,
+        attempts: 3,
+        backoff: { type: "fixed", delay: 60_000 },
+      },
+    ),
+  );
+}
+
 /** Manual "Sync now" trigger - the scheduled poll (see scripts/worker.ts) runs
  * on its own timer regardless. */
 export async function enqueueMailboxPoll() {

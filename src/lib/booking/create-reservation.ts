@@ -6,7 +6,7 @@ import { buildQuote } from "@/lib/pricing/engine";
 import { getNotificationProvider } from "@/lib/notifications/provider";
 import { renderTemplate } from "@/lib/notifications/templates";
 import { alertTeam } from "@/lib/notifications/alert";
-import { enqueueChannelSync } from "@/lib/queue";
+import { enqueueChannelSync, enqueuePricingRecalc } from "@/lib/queue";
 
 export class InventoryConflictError extends Error {
   constructor() {
@@ -459,6 +459,8 @@ export async function updateReservation(input: UpdateReservationInput) {
     throw error;
   });
 
+  // Dates may have moved - pricing recalculates; channels are unchanged here.
+  await enqueuePricingRecalc("booking edited");
   return updated;
 }
 
@@ -479,6 +481,8 @@ async function notifyChannelsOfAvailabilityChange(propertyId: string) {
   } catch (error) {
     console.error("Failed to enqueue channel sync after booking", error);
   }
+  // Availability moved, so occupancy and pace did too - refresh recommendations.
+  await enqueuePricingRecalc(`booking at ${propertyId}`);
 }
 
 /**

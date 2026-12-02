@@ -6,7 +6,8 @@ import { processChannelSync } from "@/lib/queue/processors/channel-sync";
 import { processReservationExpiry } from "@/lib/queue/processors/reservation-expiry";
 import { processRecurringExpenseRollover } from "@/lib/queue/processors/recurring-expenses";
 import { processMailboxPoll } from "@/lib/queue/processors/mailbox-poll";
-import { runDynamicPricing } from "@/lib/pricing/dynamic/run";
+import { PricingRunInProgressError, runDynamicPricing } from "@/lib/pricing/dynamic/run";
+import { notifyPricingFailure, notifyPricingSummary } from "@/lib/pricing/dynamic/summary";
 
 /**
  * Consumer process for the queues defined in src/lib/queue/index.ts. The
@@ -49,12 +50,25 @@ const mailboxPollWorker = new Worker(
 /** Recommendations only - a run never publishes a price. See src/lib/pricing/dynamic/. */
 const pricingRecalcWorker = new Worker(
   QUEUE_NAMES.pricingRecalc,
-  async () => {
-    const run = await runDynamicPricing({ trigger: "SCHEDULED" });
-    return { runId: run.id, summary: run.summary };
+  async (job) => {
+    if (job.name === "booking-change") {
+      // A run already in progress throws, and BullMQ retries a minute later.
+      const run = await runDynamicPricing({ trigger: "BOOKING_CHANGE" });
+      return { runId: run.id };
+    }
+    try {
+      const run = await runDynamicPricing({ trigger: "SCHEDULED" });
+      await notifyPricingSummary(run);
+      return { runId: run.id };
+    } catch (error) {
+      // Another run (e.g. "Recalculate now") is already producing fresh prices.
+      if (error instanceof PricingRunInProgressError) return { skipped: "run in progress" };
+      await notifyPricingFailure(error).catch(() => {});
+      throw error;
+    }
   },
-  // One at a time, and no BullMQ retries: a failed run is recorded on its
-  // PricingRun row and the next day's run starts fresh.
+  // One at a time. The daily run isn't retried (a failure is recorded and
+  // flagged in the bell); booking-change jobs carry their own retries.
   { connection, concurrency: 1 },
 );
 

@@ -125,6 +125,18 @@ describe("pricing decisions", () => {
     expect(now.get(toISODate(toReject.date))?.id).toBe(toReject.id);
   });
 
+  it("leaves exactly one standing recommendation per night after repeated runs", async () => {
+    await recalc();
+    await recalc();
+    const rows = await db.priceRecommendation.groupBy({
+      by: ["date"],
+      where: { propertyId, status: { not: "SUPERSEDED" } },
+      _count: true,
+    });
+    expect(rows.length).toBeGreaterThan(80);
+    expect(rows.filter((r) => r._count > 1)).toEqual([]);
+  });
+
   it("only accepts an edited price inside the property's limits", async () => {
     const [rec] = await pendingIds(1);
     await expect(approveEdited(rec.id, 9000, admin)).rejects.toBeInstanceOf(DecisionError);
