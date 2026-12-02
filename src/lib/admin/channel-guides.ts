@@ -173,6 +173,31 @@ export const CHANNEL_GUIDES: Record<ChannelCode, ChannelGuide> = {
     docsUrl: "https://ycs.agoda.com/",
     requiresApproval: true,
   },
+  // Not in CHANNEL_ORDER yet: added for dynamic-pricing publishing, where
+  // MakeMyTrip/Goibibo prices are exported for manual entry until a channel
+  // manager is connected.
+  MAKEMYTRIP: {
+    code: "MAKEMYTRIP",
+    name: "MakeMyTrip / Goibibo",
+    blurb:
+      "MakeMyTrip and Goibibo share one extranet. Rates are updated there by hand, or through a channel manager.",
+    commission: "Varies by contract - check your MakeMyTrip agreement",
+    fields: [
+      {
+        key: "propertyId",
+        label: "MakeMyTrip property ID",
+        placeholder: "Shown in the extranet",
+      },
+    ],
+    steps: [
+      {
+        title: "Link the property",
+        detail: "Paste the MakeMyTrip property ID so exported prices are labelled with the right listing.",
+      },
+    ],
+    docsUrl: "https://www.makemytrip.com/",
+    requiresApproval: true,
+  },
 };
 
 export const CHANNEL_ORDER: ChannelCode[] = [

@@ -1,123 +1,73 @@
 import Link from "next/link";
 import { AdminPage, PageHeader } from "@/components/admin/page-header";
-import { db } from "@/lib/db";
-import { buildQuote } from "@/lib/pricing/engine";
-import { addDays, addMonths, todayUTC } from "@/lib/dates";
-import { formatDateShort, formatINR } from "@/lib/format";
-import { PricingRuleEditor } from "@/components/admin/pricing-rule-editor";
-import { DailyRateEditor } from "@/components/admin/daily-rate-editor";
+import { PricingCalendar } from "@/components/admin/pricing/pricing-calendar";
+import { PricingNav } from "@/components/admin/pricing/pricing-nav";
+import { RunPricingButton } from "@/components/admin/pricing/run-pricing-button";
+import { Button } from "@/components/ui/button";
 import { requirePortfolioAccess } from "@/lib/auth/guards";
 import { INVENTORY_ROLES } from "@/lib/auth/roles";
+import { formatDateTime } from "@/lib/format";
+import { getPricingCalendar, getPricingProperties } from "@/lib/pricing/dynamic/queries";
 
 export const dynamic = "force-dynamic";
 
-export default async function PricingPage() {
+export default async function PricingCalendarPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ property?: string; month?: string }>;
+}) {
   await requirePortfolioAccess(INVENTORY_ROLES);
-  const today = todayUTC();
-  const horizon = addMonths(today, 3);
+  const params = await searchParams;
+  const properties = await getPricingProperties();
 
-  const properties = await db.property.findMany({
-    include: {
-      pricingRules: { orderBy: { priority: "desc" } },
-      dailyRates: { where: { date: { gte: today, lte: horizon } }, orderBy: { date: "asc" } },
-    },
-    orderBy: { name: "asc" },
-  });
+  const chosen =
+    properties.find((p) => p.id === params.property) ??
+    properties.find((p) => p.enabled) ??
+    properties[0];
+
+  const data = chosen ? await getPricingCalendar(chosen.id) : null;
+  const months = data ? [...new Set(data.days.map((d) => d.date.slice(0, 7)))] : [];
+  const month = params.month && months.includes(params.month) ? params.month : months[0];
+  const anyEnabled = properties.some((p) => p.enabled);
 
   return (
     <AdminPage>
       <PageHeader
         title="Pricing"
-        description="Base rates and the rules layered on top of them."
+        description="Recommended nightly prices for the next 90 days. Nothing goes live without approval."
+        actions={<RunPricingButton disabled={!anyEnabled} />}
       />
+      <PricingNav propertyId={chosen?.id} />
 
-      <div className="mt-6 space-y-5">
-        {properties.map((property) => {
-          // Preview the next seven nights with the rules actually applied.
-          const preview = buildQuote({
-            basePrice: Number(property.basePrice),
-            cleaningFee: 0,
-            checkIn: today,
-            checkOut: addDays(today, 7),
-            rules: property.pricingRules,
-          });
+      <p className="mt-5 rounded-lg border border-chart-3/25 bg-chart-3/8 p-4 text-sm text-muted-foreground">
+        Recommendation-only mode. Prices are calculated every night at 3 am,
+        but none are published to the website or booking sites yet. Approving
+        and publishing come next.
+        {data?.lastRun && (
+          <span className="mt-1 block text-xs">
+            Last calculated {formatDateTime(data.lastRun.startedAt)}
+            {data.lastRun.status === "FAILED" && ` - failed: ${data.lastRun.error ?? "unknown error"}`}
+            {data.lastRun.status === "RUNNING" && " - still running"}
+          </span>
+        )}
+      </p>
 
-          return (
-            <section
-              key={property.id}
-              className="soft-card"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border p-5">
-                <div>
-                  <Link
-                    href={`/admin/properties/${property.id}`}
-                    className="font-heading text-lg text-primary hover:text-primary"
-                  >
-                    {property.name}
-                  </Link>
-                  <p className="text-xs text-muted-foreground">
-                    Base rate {formatINR(Number(property.basePrice))} / night
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid gap-5 p-5 lg:grid-cols-2">
-                <div>
-                  <PricingRuleEditor
-                    propertyId={property.id}
-                    rules={property.pricingRules.map((rule) => ({
-                      id: rule.id,
-                      name: rule.name,
-                      type: rule.type,
-                      adjustmentType: rule.adjustmentType,
-                      adjustmentValue: Number(rule.adjustmentValue),
-                      isActive: rule.isActive,
-                    }))}
-                  />
-                  <DailyRateEditor
-                    propertyId={property.id}
-                    overrides={property.dailyRates.map((o) => ({
-                      date: o.date.toISOString().slice(0, 10),
-                      price: Number(o.price),
-                    }))}
-                  />
-                </div>
-
-                <div>
-                  <h3 className="text-[0.6875rem] font-semibold tracking-wide text-muted-foreground uppercase">
-                    Next seven nights
-                  </h3>
-                  <ul className="mt-3 space-y-1.5">
-                    {preview.nights.map((night) => (
-                      <li
-                        key={night.date}
-                        className="flex items-center justify-between gap-3 text-sm"
-                      >
-                        <span className="text-muted-foreground">
-                          {formatDateShort(night.date)}
-                          {night.appliedRules.length > 0 && (
-                            <span className="ml-2 text-xs">
-                              {night.appliedRules.join(", ")}
-                            </span>
-                          )}
-                        </span>
-                        <span
-                          className={
-                            night.price !== night.basePrice
-                              ? "font-medium tabular-nums text-primary"
-                              : "tabular-nums text-foreground"
-                          }
-                        >
-                          {formatINR(night.price)}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-            </section>
-          );
-        })}
+      <div className="mt-5">
+        {!data || !month ? (
+          <p className="text-sm text-muted-foreground">No properties to price yet.</p>
+        ) : !data.property.enabled ? (
+          <div className="soft-card p-6 text-center">
+            <p className="font-medium text-foreground">{data.property.name} isn&apos;t set up for dynamic pricing</p>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Set its minimum and maximum prices and switch it on to get recommendations.
+            </p>
+            <Button className="mt-4" render={<Link href={`/admin/pricing/settings?property=${data.property.id}`} />}>
+              Set up pricing
+            </Button>
+          </div>
+        ) : (
+          <PricingCalendar data={data} month={month} properties={properties} />
+        )}
       </div>
     </AdminPage>
   );

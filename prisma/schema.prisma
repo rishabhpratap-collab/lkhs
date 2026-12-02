@@ -50,6 +50,17 @@ model User {
   createdTransactions Transaction[]
   pushSubscriptions   PushSubscription[]
 
+  pricingSettingsUpdated PricingSettings[]     @relation("PricingSettingsUpdatedBy")
+  pricingRuns            PricingRun[]          @relation("PricingRunTriggeredBy")
+  priceRecsDecided       PriceRecommendation[] @relation("PriceRecommendationDecidedBy")
+  priceDecisions         PriceDecision[]       @relation("PriceDecisionUser")
+  priceLocksCreated      PriceLock[]           @relation("PriceLockCreatedBy")
+  priceLocksReleased     PriceLock[]           @relation("PriceLockReleasedBy")
+  priceHistoryCreated    PriceHistory[]        @relation("PriceHistoryCreatedBy")
+  priceSyncJobsCreated   PriceSyncJob[]        @relation("PriceSyncJobCreatedBy")
+  localEventsCreated     LocalEvent[]          @relation("LocalEventCreatedBy")
+  competitorRatesCreated CompetitorRate[]      @relation("CompetitorRateCreatedBy")
+
   @@index([role])
 }
 
@@ -190,14 +201,14 @@ model Review {
   response    String?
   respondedAt DateTime?
 
-  status     ReviewStatus @default(PUBLISHED)
-  source     ReviewSource @default(DIRECT)
+  status         ReviewStatus @default(PUBLISHED)
+  source         ReviewSource @default(DIRECT)
   // Pins the review to the top of its own property page.
-  isFeatured Boolean      @default(false)
+  isFeatured     Boolean      @default(false)
   // Separate from `isFeatured`: puts the review in the homepage rail. A
   // review can be pinned on its listing without appearing site-wide, or
   // vice versa.
-  featuredOnHome Boolean  @default(false)
+  featuredOnHome Boolean      @default(false)
 
   // Display identity for imported / admin-entered reviews. When `guestId` is
   // set the guest record wins and these stay null.
@@ -272,24 +283,29 @@ model Property {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  images              PropertyImage[]
-  amenities           PropertyAmenity[]
-  highlights          PropertyHighlight[]
-  thingsToKnow        PropertyThingToKnow[]
-  units               Unit[]
-  pricingRules        PricingRule[]
-  dailyRates          DailyRate[]
-  reservations        Reservation[]
-  channelProperties   ChannelProperty[]
-  transactions        Transaction[]
-  recurringExpenses   RecurringExpense[]
-  budgets             Budget[]
-  reviews             Review[]
-  wishlist            Wishlist[]
-  stakeholderLinks    StakeholderProperty[]
-  cleaningTasks       CleaningTask[]
-  maintenanceTasks    MaintenanceTask[]
-  propertyAssignments PropertyAssignment[]
+  images               PropertyImage[]
+  amenities            PropertyAmenity[]
+  highlights           PropertyHighlight[]
+  thingsToKnow         PropertyThingToKnow[]
+  units                Unit[]
+  pricingRules         PricingRule[]
+  dailyRates           DailyRate[]
+  pricingSettings      PricingSettings?
+  priceRecommendations PriceRecommendation[]
+  priceLocks           PriceLock[]
+  priceHistory         PriceHistory[]
+  priceSyncJobs        PriceSyncJob[]
+  reservations         Reservation[]
+  channelProperties    ChannelProperty[]
+  transactions         Transaction[]
+  recurringExpenses    RecurringExpense[]
+  budgets              Budget[]
+  reviews              Review[]
+  wishlist             Wishlist[]
+  stakeholderLinks     StakeholderProperty[]
+  cleaningTasks        CleaningTask[]
+  maintenanceTasks     MaintenanceTask[]
+  propertyAssignments  PropertyAssignment[]
 
   @@index([status])
   @@index([excludeFromBackOffice])
@@ -478,6 +494,319 @@ model DailyRate {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
+// DYNAMIC PRICING - recommendations are calculated automatically, but a
+// price only reaches the website or an OTA after a person approves it.
+// Engine code lives in src/lib/pricing/dynamic/. History tables here are
+// append-only: rows are added, never rewritten.
+// ──────────────────────────────────────────────────────────────────────────
+
+// One row per property that has been set up for dynamic pricing. Base price,
+// cleaning fee and guest capacity stay on Property - not duplicated here.
+model PricingSettings {
+  id             String   @id @default(cuid())
+  propertyId     String   @unique
+  enabled        Boolean  @default(false)
+  minPrice       Decimal  @db.Decimal(12, 2)
+  maxPrice       Decimal  @db.Decimal(12, 2)
+  minStay        Int      @default(1)
+  roundingStep   Int      @default(50)
+  // Largest move (either way) from the current live price in one recalculation.
+  maxChangePct   Decimal  @default(15) @db.Decimal(5, 2)
+  // Bounds on the combined adjustment, so rules can't stack without limit.
+  maxPremiumPct  Decimal  @default(40) @db.Decimal(5, 2)
+  maxDiscountPct Decimal  @default(30) @db.Decimal(5, 2)
+  // Adjustment percentages, thresholds and demand weights. Validated by the
+  // zod schema in src/lib/pricing/dynamic/config.ts.
+  config         Json
+  updatedById    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  property  Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  updatedBy User?    @relation("PricingSettingsUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+}
+
+enum PricingRunTrigger {
+  SCHEDULED
+  MANUAL
+  BOOKING_CHANGE
+}
+
+enum PricingRunStatus {
+  RUNNING
+  SUCCESS
+  FAILED
+}
+
+model PricingRun {
+  id            String            @id @default(cuid())
+  trigger       PricingRunTrigger
+  status        PricingRunStatus  @default(RUNNING)
+  engineVersion String
+  // The IST calendar date the run priced from (day 1 of the 90-day window).
+  asOfDate      DateTime          @db.Date
+  triggeredById String?
+  summary       Json?
+  error         String?
+  startedAt     DateTime          @default(now())
+  finishedAt    DateTime?
+
+  triggeredBy     User?                 @relation("PricingRunTriggeredBy", fields: [triggeredById], references: [id], onDelete: SetNull)
+  recommendations PriceRecommendation[]
+
+  @@index([startedAt])
+  @@index([status])
+}
+
+enum DemandLevel {
+  LOW
+  MODERATE
+  HIGH
+  VERY_HIGH
+}
+
+enum RecommendationStatus {
+  PENDING // waiting for a person
+  APPROVED
+  REJECTED
+  SUPERSEDED // a newer run replaced it before anyone acted
+  UNCHANGED // recommended price equals the live price - nothing to approve
+  LOCKED // date is manually locked
+  BOOKED // night is already sold
+}
+
+model PriceRecommendation {
+  id               String               @id @default(cuid())
+  runId            String
+  propertyId       String
+  date             DateTime             @db.Date
+  basePrice        Decimal              @db.Decimal(12, 2)
+  currentPrice     Decimal              @db.Decimal(12, 2)
+  recommendedPrice Decimal              @db.Decimal(12, 2)
+  demandScore      Int
+  demandLevel      DemandLevel
+  // Portfolio + nearby-nights occupancy used for this date, 0-100. Null when
+  // the date is too far out for occupancy to mean anything yet.
+  occupancyPct     Decimal?             @db.Decimal(5, 2)
+  // Every signal and adjustment, with its reason - see EngineResult.
+  factors          Json
+  inputsHash       String
+  status           RecommendationStatus
+  // Set when someone approves (possibly with an edited price) or rejects.
+  decidedPrice     Decimal?             @db.Decimal(12, 2)
+  decidedById      String?
+  decidedAt        DateTime?
+  createdAt        DateTime             @default(now())
+
+  run       PricingRun      @relation(fields: [runId], references: [id], onDelete: Cascade)
+  property  Property        @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  decidedBy User?           @relation("PriceRecommendationDecidedBy", fields: [decidedById], references: [id], onDelete: SetNull)
+  decisions PriceDecision[]
+  history   PriceHistory[]
+
+  @@unique([runId, propertyId, date])
+  @@index([propertyId, date, status])
+  @@index([status])
+}
+
+enum PriceDecisionAction {
+  APPROVE
+  EDIT_AND_APPROVE
+  REJECT
+  UNDO
+}
+
+// Append-only record of every approval decision - who, when, what price.
+model PriceDecision {
+  id               String              @id @default(cuid())
+  recommendationId String
+  action           PriceDecisionAction
+  price            Decimal?            @db.Decimal(12, 2)
+  note             String?
+  userId           String?
+  userName         String
+  createdAt        DateTime            @default(now())
+
+  recommendation PriceRecommendation @relation(fields: [recommendationId], references: [id], onDelete: Cascade)
+  user           User?               @relation("PriceDecisionUser", fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([recommendationId])
+  @@index([createdAt])
+}
+
+model PriceLock {
+  id           String    @id @default(cuid())
+  propertyId   String
+  startDate    DateTime  @db.Date
+  endDate      DateTime  @db.Date
+  // Null keeps whatever price is live; set to pin a specific price.
+  price        Decimal?  @db.Decimal(12, 2)
+  reason       String?
+  createdById  String?
+  createdAt    DateTime  @default(now())
+  releasedAt   DateTime?
+  releasedById String?
+
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  createdBy  User?    @relation("PriceLockCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  releasedBy User?    @relation("PriceLockReleasedBy", fields: [releasedById], references: [id], onDelete: SetNull)
+
+  @@index([propertyId, startDate, endDate])
+}
+
+enum PriceSource {
+  DYNAMIC // approved recommendation
+  MANUAL // typed in by a person outside the recommendation flow
+  UNDO // restored an earlier price
+}
+
+enum PricePublishStatus {
+  QUEUED
+  SENT
+  VERIFIED
+  FAILED
+  MANUAL_PENDING // channel without an API - waiting for someone to enter it
+  MANUAL_CONFIRMED // someone confirmed they entered it on the extranet
+}
+
+// Ledger of every price that was published (or queued to publish) for a
+// channel and date. Never updated in place except for its publish status.
+model PriceHistory {
+  id               String             @id @default(cuid())
+  propertyId       String
+  channel          ChannelCode
+  date             DateTime           @db.Date
+  price            Decimal            @db.Decimal(12, 2)
+  previousPrice    Decimal?           @db.Decimal(12, 2)
+  source           PriceSource
+  recommendationId String?
+  syncJobId        String?
+  publishStatus    PricePublishStatus @default(QUEUED)
+  createdById      String?
+  createdAt        DateTime           @default(now())
+
+  property       Property             @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  recommendation PriceRecommendation? @relation(fields: [recommendationId], references: [id], onDelete: SetNull)
+  syncJob        PriceSyncJob?        @relation(fields: [syncJobId], references: [id], onDelete: SetNull)
+  createdBy      User?                @relation("PriceHistoryCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([propertyId, channel, date, createdAt])
+  @@index([syncJobId])
+}
+
+enum PriceSyncStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  MANUAL_PENDING
+  CANCELLED
+}
+
+// One batch of approved prices headed for one channel. `idempotencyKey` is a
+// hash of property + channel + dates + prices, so the same batch can never be
+// queued (or sent) twice.
+model PriceSyncJob {
+  id             String          @id @default(cuid())
+  propertyId     String
+  channel        ChannelCode
+  idempotencyKey String          @unique
+  payload        Json
+  status         PriceSyncStatus @default(QUEUED)
+  attempts       Int             @default(0)
+  lastError      String?
+  nextAttemptAt  DateTime?
+  verifiedAt     DateTime?
+  createdById    String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  property  Property         @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  createdBy User?            @relation("PriceSyncJobCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  history   PriceHistory[]
+  logs      ChannelSyncLog[]
+
+  @@index([status, nextAttemptAt])
+  @@index([propertyId])
+}
+
+enum EventImpact {
+  LOW
+  MEDIUM
+  HIGH
+  VERY_HIGH
+}
+
+enum Confidence {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum EventRecurrence {
+  NONE
+  YEARLY // same calendar dates every year - only for fixed-date holidays
+}
+
+model LocalEvent {
+  id            String          @id @default(cuid())
+  name          String
+  location      String          @default("Indore")
+  startDate     DateTime        @db.Date
+  endDate       DateTime        @db.Date
+  impact        EventImpact     @default(MEDIUM)
+  adjustmentPct Decimal         @db.Decimal(5, 2)
+  confidence    Confidence      @default(MEDIUM)
+  // Empty means every property type.
+  propertyTypes PropertyType[]  @default([])
+  recurrence    EventRecurrence @default(NONE)
+  isActive      Boolean         @default(true)
+  notes         String?
+  createdById   String?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  createdBy User? @relation("LocalEventCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([startDate, endDate])
+}
+
+// Comparable listings tracked by hand. Rates are entered or imported from
+// CSV by staff - never scraped.
+model Competitor {
+  id           String       @id @default(cuid())
+  name         String
+  propertyType PropertyType @default(APARTMENT)
+  locationArea String
+  maxGuests    Int
+  bedrooms     Int?
+  listingUrl   String?
+  notes        String?
+  isActive     Boolean      @default(true)
+  createdAt    DateTime     @default(now())
+
+  rates CompetitorRate[]
+}
+
+model CompetitorRate {
+  id           String   @id @default(cuid())
+  competitorId String
+  stayDate     DateTime @db.Date
+  observedOn   DateTime @db.Date
+  price        Decimal  @db.Decimal(12, 2)
+  minStay      Int?
+  source       String
+  createdById  String?
+  createdAt    DateTime @default(now())
+
+  competitor Competitor @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+  createdBy  User?      @relation("CompetitorRateCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([competitorId, stayDate, observedOn, source])
+  @@index([stayDate])
+}
+
+// ──────────────────────────────────────────────────────────────────────────
 // RESERVATIONS
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -520,16 +849,16 @@ model Reservation {
 
   // Guest-facing price snapshot at time of booking (operational, not the
   // accounting source of truth - Transaction rows are).
-  nightlyRate Decimal @db.Decimal(12, 2)
-  nights      Int
-  subtotal    Decimal @db.Decimal(12, 2)
-  cleaningFee Decimal @default(0) @db.Decimal(12, 2)
-  taxes       Decimal @default(0) @db.Decimal(12, 2)
-  discount    Decimal @default(0) @db.Decimal(12, 2)
-  total       Decimal @db.Decimal(12, 2)
-  platformFee Decimal @default(0) @db.Decimal(12, 2)
-  hostTax     Decimal @default(0) @db.Decimal(12, 2)
-  otherCharges Decimal @default(0) @db.Decimal(12, 2)
+  nightlyRate         Decimal @db.Decimal(12, 2)
+  nights              Int
+  subtotal            Decimal @db.Decimal(12, 2)
+  cleaningFee         Decimal @default(0) @db.Decimal(12, 2)
+  taxes               Decimal @default(0) @db.Decimal(12, 2)
+  discount            Decimal @default(0) @db.Decimal(12, 2)
+  total               Decimal @db.Decimal(12, 2)
+  platformFee         Decimal @default(0) @db.Decimal(12, 2)
+  hostTax             Decimal @default(0) @db.Decimal(12, 2)
+  otherCharges        Decimal @default(0) @db.Decimal(12, 2)
   hasCustomFinancials Boolean @default(false)
 
   internalNotes String?
@@ -628,6 +957,7 @@ enum ChannelCode {
   AIRBNB
   BOOKING_COM
   AGODA
+  MAKEMYTRIP // also covers Goibibo - one shared extranet
 }
 
 enum ChannelConnectionStatus {
@@ -692,10 +1022,14 @@ model ChannelSyncLog {
   message           String?
   startedAt         DateTime      @default(now())
   finishedAt        DateTime?
+  // Set when this log belongs to a dynamic-pricing publish job.
+  priceSyncJobId    String?
 
   channelProperty ChannelProperty @relation(fields: [channelPropertyId], references: [id], onDelete: Cascade)
+  priceSyncJob    PriceSyncJob?   @relation(fields: [priceSyncJobId], references: [id], onDelete: SetNull)
 
   @@index([channelPropertyId])
+  @@index([priceSyncJobId])
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -710,23 +1044,23 @@ model ChannelSyncLog {
 // equivalent for a Hostinger-hosted mailbox, so the password itself is
 // stored, encrypted at rest - never in plaintext.
 model MailboxIntegration {
-  id                String                  @id @default(cuid())
-  email             String
-  imapHost          String
-  imapPort          Int
-  imapSecure        Boolean                 @default(true)
-  passwordEncrypted String
-  status            ChannelConnectionStatus @default(NOT_CONFIGURED)
-  connectedAt       DateTime?
-  disconnectedAt    DateTime?
-  lastSyncAt        DateTime?
+  id                  String                  @id @default(cuid())
+  email               String
+  imapHost            String
+  imapPort            Int
+  imapSecure          Boolean                 @default(true)
+  passwordEncrypted   String
+  status              ChannelConnectionStatus @default(NOT_CONFIGURED)
+  connectedAt         DateTime?
+  disconnectedAt      DateTime?
+  lastSyncAt          DateTime?
   // Polls that failed in a row for a network-type reason. Reset on the next
   // good poll; the team is alerted once when it reaches a threshold instead
   // of the mailbox being switched off on the first blip.
-  consecutiveFailures Int                   @default(0)
-  lastError         String?
-  createdAt         DateTime                @default(now())
-  updatedAt         DateTime                @updatedAt
+  consecutiveFailures Int                     @default(0)
+  lastError           String?
+  createdAt           DateTime                @default(now())
+  updatedAt           DateTime                @updatedAt
 }
 
 // Single shared Anthropic API key, admin-configured here instead of only via

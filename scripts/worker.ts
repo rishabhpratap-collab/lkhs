@@ -6,6 +6,7 @@ import { processChannelSync } from "@/lib/queue/processors/channel-sync";
 import { processReservationExpiry } from "@/lib/queue/processors/reservation-expiry";
 import { processRecurringExpenseRollover } from "@/lib/queue/processors/recurring-expenses";
 import { processMailboxPoll } from "@/lib/queue/processors/mailbox-poll";
+import { runDynamicPricing } from "@/lib/pricing/dynamic/run";
 
 /**
  * Consumer process for the queues defined in src/lib/queue/index.ts. The
@@ -45,7 +46,19 @@ const mailboxPollWorker = new Worker(
   { connection },
 );
 
-for (const worker of [channelSyncWorker, reservationExpiryWorker, recurringExpensesWorker, mailboxPollWorker]) {
+/** Recommendations only - a run never publishes a price. See src/lib/pricing/dynamic/. */
+const pricingRecalcWorker = new Worker(
+  QUEUE_NAMES.pricingRecalc,
+  async () => {
+    const run = await runDynamicPricing({ trigger: "SCHEDULED" });
+    return { runId: run.id, summary: run.summary };
+  },
+  // One at a time, and no BullMQ retries: a failed run is recorded on its
+  // PricingRun row and the next day's run starts fresh.
+  { connection, concurrency: 1 },
+);
+
+for (const worker of [channelSyncWorker, reservationExpiryWorker, recurringExpensesWorker, mailboxPollWorker, pricingRecalcWorker]) {
   worker.on("completed", (job) => {
     console.log(`[worker] ${job.queueName}#${job.id} completed`);
   });
@@ -76,6 +89,18 @@ mailboxPollQueue
     console.error("[worker] failed to schedule mailbox poll:", err);
   });
 
+/** Daily pricing recommendations for the next 90 nights, 03:00 India time. */
+const pricingRecalcQueue = new Queue(QUEUE_NAMES.pricingRecalc, { connection });
+pricingRecalcQueue
+  .upsertJobScheduler(
+    "daily-pricing",
+    { pattern: "0 3 * * *", tz: "Asia/Kolkata" },
+    { name: "recalculate", opts: { attempts: 1 } },
+  )
+  .catch((err) => {
+    console.error("[worker] failed to schedule daily pricing:", err);
+  });
+
 console.log("[worker] listening on:", Object.values(QUEUE_NAMES).join(", "));
 
 process.on("SIGTERM", async () => {
@@ -84,6 +109,7 @@ process.on("SIGTERM", async () => {
     reservationExpiryWorker.close(),
     recurringExpensesWorker.close(),
     mailboxPollWorker.close(),
+    pricingRecalcWorker.close(),
   ]);
   process.exit(0);
 });

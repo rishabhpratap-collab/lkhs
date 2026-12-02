@@ -52,6 +52,13 @@ export const SETTINGS_ROLES: RoleName[] = ["SUPER_ADMIN", "ADMIN"];
 /** Rates, pricing rules, channel sync and property setup. */
 export const INVENTORY_ROLES: RoleName[] = ["SUPER_ADMIN", "ADMIN", "MANAGER"];
 
+/**
+ * Approving, editing or rejecting dynamic-pricing recommendations - the step
+ * that lets a price go live. Managers can view and tune settings
+ * (INVENTORY_ROLES) but not approve.
+ */
+export const PRICE_APPROVE_ROLES: RoleName[] = ["SUPER_ADMIN", "ADMIN"];
+
 /** Listing copy, photos and reviews. */
 export const LISTING_ROLES: RoleName[] = [...INVENTORY_ROLES, "MARKETING"];
 
