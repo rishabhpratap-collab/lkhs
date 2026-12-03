@@ -9,6 +9,8 @@ import { can, INVENTORY_ROLES, PRICE_APPROVE_ROLES } from "@/lib/auth/roles";
 import { formatDateShort, formatDateTime } from "@/lib/format";
 import { CHANNEL_NAMES } from "@/lib/pricing/dynamic/publishing/adapters";
 import { getPublishingOverview } from "@/lib/pricing/dynamic/publishing/queries";
+import { getLaunchChecklist, type CheckState } from "@/lib/pricing/dynamic/launch";
+import { cn } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 
@@ -21,10 +23,17 @@ const JOB_STATUS: Record<string, { label: string; className: string }> = {
   CANCELLED: { label: "Replaced", className: "border-border bg-muted text-muted-foreground" },
 };
 
+const CHECK_STYLE: Record<CheckState, { mark: string; className: string; label: string }> = {
+  done: { mark: "✓", className: "bg-chart-1/15 text-chart-1", label: "Done" },
+  todo: { mark: "○", className: "bg-muted text-muted-foreground", label: "To do" },
+  warning: { mark: "!", className: "bg-chart-4/15 text-chart-4", label: "Needs a look" },
+  info: { mark: "i", className: "bg-chart-3/15 text-chart-3", label: "Note" },
+};
+
 export default async function PricingPublishingPage() {
   const { user } = await requirePortfolioAccess(INVENTORY_ROLES);
   const isAdmin = can(user.role, PRICE_APPROVE_ROLES);
-  const data = await getPublishingOverview();
+  const [data, checklist] = await Promise.all([getPublishingOverview(), getLaunchChecklist()]);
   const on = data.enabled.length > 0;
 
   return (
@@ -33,6 +42,29 @@ export default async function PricingPublishingPage() {
       <PricingNav />
 
       <div className="mt-5 space-y-5">
+        <Panel title="Launch checklist" description="Worked out from live data. Get these green before switching publishing on, then keep an eye on them.">
+          <ul className="space-y-3">
+            {checklist.map((c) => {
+              const style = CHECK_STYLE[c.state];
+              return (
+                <li key={c.key} className="flex items-start gap-3 text-sm">
+                  <span
+                    className={cn("mt-0.5 grid size-5 shrink-0 place-items-center rounded-full text-[0.6875rem] font-bold", style.className)}
+                    aria-label={style.label}
+                    title={style.label}
+                  >
+                    {style.mark}
+                  </span>
+                  <span>
+                    <span className="font-medium text-foreground">{c.title}</span>
+                    <span className="block text-xs text-muted-foreground">{c.detail}</span>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </Panel>
+
         <Panel title="Publishing">
           {on ? (
             <div className="space-y-3 text-sm">

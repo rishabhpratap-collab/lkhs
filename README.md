@@ -65,7 +65,8 @@ variance - is computed from `Transaction` rows at read time
 prisma/schema.prisma        data model
 prisma/seed.ts              demo portfolio
 src/lib/finance/            P&L, ROI, capital recovery, break-even
-src/lib/pricing/engine.ts   base rate + stacked pricing rules
+src/lib/pricing/engine.ts   base rate + stacked pricing rules (website)
+src/lib/pricing/dynamic/    dynamic pricing - see docs/dynamic-pricing.md
 src/lib/booking/            transaction-safe reservation creation
 src/lib/payments/           provider-agnostic payment interface
 src/lib/notifications/      email / WhatsApp / SMS interface + templates
