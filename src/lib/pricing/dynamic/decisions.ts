@@ -120,7 +120,7 @@ export async function undoDecision(recommendationId: string, actor: Actor, note?
     throw new DecisionError("Only an approved or rejected night can be undone.", 409);
   }
   if (rec.date < todayInZone()) throw new DecisionError("That night has already passed.", 409);
-  if (rec._count.history > 0) throw new DecisionError("This price has already been published, so it can't be undone here.", 409);
+  if (rec._count.history > 0) throw new DecisionError("This price has already gone to the publishing queue, so it can't be undone here - restore the earlier price instead.", 409);
 
   const newer = await db.priceRecommendation.count({
     where: {

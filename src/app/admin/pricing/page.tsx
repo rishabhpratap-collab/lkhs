@@ -9,6 +9,7 @@ import { requirePortfolioAccess } from "@/lib/auth/guards";
 import { can, INVENTORY_ROLES, PRICE_APPROVE_ROLES } from "@/lib/auth/roles";
 import { formatDateTime } from "@/lib/format";
 import { getPricingCalendar, getPricingProperties } from "@/lib/pricing/dynamic/queries";
+import { CHANNEL_NAMES, enabledPublishChannels } from "@/lib/pricing/dynamic/publishing/adapters";
 
 export const dynamic = "force-dynamic";
 
@@ -31,6 +32,7 @@ export default async function PricingCalendarPage({
   const months = data ? [...new Set(data.days.map((d) => d.date.slice(0, 7)))] : [];
   const month = params.month && months.includes(params.month) ? params.month : months[0];
   const anyEnabled = properties.some((p) => p.enabled);
+  const channels = enabledPublishChannels();
 
   return (
     <AdminPage>
@@ -42,9 +44,18 @@ export default async function PricingCalendarPage({
       <PricingNav propertyId={chosen?.id} />
 
       <p className="mt-5 rounded-lg border border-chart-3/25 bg-chart-3/8 p-4 text-sm text-muted-foreground">
-        Recommendation-only mode. Prices are calculated every night at 3 am and
-        can be approved here, but approved prices aren&apos;t published to the
-        website or booking sites yet - publishing is switched on separately.
+        {channels.length === 0 ? (
+          <>
+            Recommendation-only mode. Prices are calculated every night at 3 am and
+            can be approved here, but approved prices aren&apos;t published to the
+            website or booking sites - publishing is switched off.
+          </>
+        ) : (
+          <>
+            Publishing is on for {channels.map((c) => CHANNEL_NAMES[c]).join(", ")}. Approving a price sends it there
+            {channels.some((c) => c !== "WEBSITE") && " (booking sites are entered by hand from the Publishing tab)"}.
+          </>
+        )}
         {data?.lastRun && (
           <span className="mt-1 block text-xs">
             Last calculated {formatDateTime(data.lastRun.startedAt)}
@@ -69,7 +80,7 @@ export default async function PricingCalendarPage({
           </div>
         ) : (
           <div className="space-y-5">
-            <PricingCalendar data={data} month={month} properties={properties} canApprove={canApprove} />
+            <PricingCalendar data={data} month={month} properties={properties} canApprove={canApprove} publishingOn={channels.length > 0} />
             <PricingLocks
               propertyId={data.property.id}
               locks={data.locks}

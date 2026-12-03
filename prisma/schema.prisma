@@ -667,6 +667,7 @@ enum PricePublishStatus {
   FAILED
   MANUAL_PENDING // channel without an API - waiting for someone to enter it
   MANUAL_CONFIRMED // someone confirmed they entered it on the extranet
+  SUPERSEDED // a newer approval for the same night replaced it before it went out
 }
 
 // Ledger of every price that was published (or queued to publish) for a

@@ -8,6 +8,7 @@ import { processRecurringExpenseRollover } from "@/lib/queue/processors/recurrin
 import { processMailboxPoll } from "@/lib/queue/processors/mailbox-poll";
 import { PricingRunInProgressError, runDynamicPricing } from "@/lib/pricing/dynamic/run";
 import { notifyPricingFailure, notifyPricingSummary } from "@/lib/pricing/dynamic/summary";
+import { processDueJobs } from "@/lib/pricing/dynamic/publishing/publisher";
 
 /**
  * Consumer process for the queues defined in src/lib/queue/index.ts. The
@@ -72,7 +73,16 @@ const pricingRecalcWorker = new Worker(
   { connection, concurrency: 1 },
 );
 
-for (const worker of [channelSyncWorker, reservationExpiryWorker, recurringExpensesWorker, mailboxPollWorker, pricingRecalcWorker]) {
+/** Sends queued, approved prices and retries failed ones. The queue itself
+ * lives in the database (PriceSyncJob); this only decides when to look. Does
+ * nothing unless PRICE_PUBLISHING_CHANNELS is set. */
+const pricePublishWorker = new Worker(
+  QUEUE_NAMES.pricePublish,
+  async () => processDueJobs(),
+  { connection, concurrency: 1 },
+);
+
+for (const worker of [channelSyncWorker, reservationExpiryWorker, recurringExpensesWorker, mailboxPollWorker, pricingRecalcWorker, pricePublishWorker]) {
   worker.on("completed", (job) => {
     console.log(`[worker] ${job.queueName}#${job.id} completed`);
   });
@@ -115,6 +125,13 @@ pricingRecalcQueue
     console.error("[worker] failed to schedule daily pricing:", err);
   });
 
+const pricePublishQueue = new Queue(QUEUE_NAMES.pricePublish, { connection });
+pricePublishQueue
+  .upsertJobScheduler("publish-sweep", { pattern: "*/2 * * * *" }, { name: "sweep", opts: { attempts: 1, removeOnComplete: 50, removeOnFail: 50 } })
+  .catch((err) => {
+    console.error("[worker] failed to schedule price publishing:", err);
+  });
+
 console.log("[worker] listening on:", Object.values(QUEUE_NAMES).join(", "));
 
 process.on("SIGTERM", async () => {
@@ -124,6 +141,7 @@ process.on("SIGTERM", async () => {
     recurringExpensesWorker.close(),
     mailboxPollWorker.close(),
     pricingRecalcWorker.close(),
+    pricePublishWorker.close(),
   ]);
   process.exit(0);
 });

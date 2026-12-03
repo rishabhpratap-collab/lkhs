@@ -6,7 +6,7 @@ import { DEFAULT_CONFIG } from "./config";
 import {
   approveEdited, approveOrReject, createLock, DecisionError, releaseLock, undoDecision,
 } from "./decisions";
-import { runDynamicPricing } from "./run";
+import { runPricingWhenFree } from "./testing";
 import { todayInZone } from "./time";
 
 /**
@@ -20,7 +20,7 @@ describe("pricing decisions", () => {
   let admin: User;
 
   async function recalc() {
-    return runDynamicPricing({ trigger: "MANUAL", userId: admin.id, propertyIds: [propertyId] });
+    return runPricingWhenFree({ trigger: "MANUAL", userId: admin.id, propertyIds: [propertyId] });
   }
 
   /** The standing (newest, not superseded) recommendation for each night. */
@@ -135,6 +135,31 @@ describe("pricing decisions", () => {
     });
     expect(rows.length).toBeGreaterThan(80);
     expect(rows.filter((r) => r._count > 1)).toEqual([]);
+  });
+
+  it("keeps a waiting approval even when the new calculation says 'no change'", async () => {
+    const [rec] = await pendingIds(1);
+    await approveOrReject("APPROVE", { recommendationIds: [rec.id] }, admin);
+    // The live price now matches the approved price, so a fresh calculation
+    // for this night would come out as UNCHANGED.
+    await db.dailyRate.create({ data: { propertyId, date: rec.date, price: rec.recommendedPrice } });
+    await recalc();
+    const rows = await db.priceRecommendation.findMany({ where: { propertyId, date: rec.date, status: { not: "SUPERSEDED" } } });
+    expect(rows.map((r) => r.id)).toEqual([rec.id]);
+    await db.dailyRate.deleteMany({ where: { propertyId, date: rec.date } });
+  });
+
+  it("lets a booking replace an approval that hasn't been published", async () => {
+    const [rec] = await pendingIds(1);
+    await approveOrReject("APPROVE", { recommendationIds: [rec.id] }, admin);
+    const unit = await db.unit.findFirstOrThrow({ where: { propertyId } });
+    await db.inventoryNight.create({ data: { unitId: unit.id, date: rec.date, blockReason: "Test block" } });
+    await recalc();
+    const rows = await db.priceRecommendation.findMany({ where: { propertyId, date: rec.date, status: { not: "SUPERSEDED" } } });
+    expect(rows.map((r) => r.status)).toEqual(["BOOKED"]);
+    // The decision itself is still on record.
+    expect(await db.priceDecision.count({ where: { recommendationId: rec.id, action: "APPROVE" } })).toBe(1);
+    await db.inventoryNight.deleteMany({ where: { unitId: unit.id, date: rec.date } });
   });
 
   it("only accepts an edited price inside the property's limits", async () => {

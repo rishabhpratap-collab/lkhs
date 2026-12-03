@@ -80,9 +80,38 @@ function changePct(from: number, to: number) {
 }
 
 /** The price a night will carry if things go ahead: an approved (maybe edited) price, else the recommendation. */
+type Rec = NonNullable<PricingDay["recommendation"]>;
+
+const CHANNEL_NAME: Record<string, string> = {
+  WEBSITE: "Website", AIRBNB: "Airbnb", BOOKING_COM: "Booking.com", AGODA: "Agoda", MAKEMYTRIP: "MakeMyTrip",
+};
+
+const PUBLISH_LABEL: Record<string, string> = {
+  QUEUED: "Queued",
+  SENT: "Sent, checking",
+  VERIFIED: "Published",
+  FAILED: "Publishing failed",
+  MANUAL_PENDING: "Waiting to be entered",
+  MANUAL_CONFIRMED: "Entered",
+  SUPERSEDED: "Replaced",
+};
+
+/** One line for the calendar cell: the least-finished channel wins. */
+function publishSummary(rec: Rec): { label: string; tone: "ok" | "busy" | "manual" | "failed" } | null {
+  const states = rec.publish.filter((p) => p.status !== "SUPERSEDED");
+  if (states.length === 0) return null;
+  if (states.some((p) => p.status === "FAILED")) return { label: "Publishing failed", tone: "failed" };
+  if (states.some((p) => p.status === "QUEUED" || p.status === "SENT")) return { label: "Publishing", tone: "busy" };
+  if (states.some((p) => p.status === "MANUAL_PENDING")) return { label: "Enter on sites", tone: "manual" };
+  if (states.some((p) => p.channel === "WEBSITE" && p.source === "UNDO")) return { label: "Restored", tone: "ok" };
+  return { label: "Published", tone: "ok" };
+}
+
 function shownPrice(day: PricingDay) {
   const rec = day.recommendation;
   if (!rec) return day.livePrice;
+  // Restored to the earlier website price: what's live is what counts.
+  if (rec.publish.some((p) => p.channel === "WEBSITE" && p.source === "UNDO")) return day.livePrice;
   return rec.status === "APPROVED" && rec.decidedPrice !== null ? rec.decidedPrice : rec.recommendedPrice;
 }
 
@@ -91,11 +120,13 @@ export function PricingCalendar({
   month,
   properties,
   canApprove,
+  publishingOn,
 }: {
   data: PricingCalendarData;
   month: string;
   properties: { id: string; name: string; enabled: boolean }[];
   canApprove: boolean;
+  publishingOn: boolean;
 }) {
   const router = useRouter();
   const [openDate, setOpenDate] = useState<string | null>(null);
@@ -129,7 +160,17 @@ export function PricingCalendar({
     try {
       const result = await postJson("/api/admin/pricing/dynamic/decisions", "POST", body);
       const skipped = result.skipped ? ` (${result.skipped} had already changed - skipped)` : "";
-      toast.success(success(result.decided) + skipped);
+      const p = result.publishing;
+      const publishing = !p?.enabled
+        ? ""
+        : p.error
+          ? ` ${p.error}`
+          : p.failed
+            ? ` Some prices didn't publish yet - see the Publishing tab.`
+            : p.queued
+              ? " Sent for publishing."
+              : "";
+      toast.success(success(result.decided) + skipped + publishing);
       setSelected(new Set());
       setSelecting(false);
       setConfirmAll(false);
@@ -316,6 +357,7 @@ export function PricingCalendar({
             propertyId={data.property.id}
             limits={{ min: data.property.minPrice, max: data.property.maxPrice }}
             canApprove={canApprove}
+            publishingOn={publishingOn}
             busy={busy}
             onDecide={decide}
             onLockChanged={() => router.refresh()}
@@ -353,6 +395,7 @@ function DayCell({
   const price = shownPrice(day);
   const diff = rec ? changePct(day.livePrice, price) : 0;
   const status: RecommendationStatus | null = day.booked ? "BOOKED" : rec?.status ?? null;
+  const pub = rec && status === "APPROVED" ? publishSummary(rec) : null;
   const selectable = selecting && status === "PENDING";
 
   return (
@@ -365,6 +408,7 @@ function DayCell({
         day.booked ? "border-transparent bg-primary/8" : "border-border bg-background",
         status === "PENDING" && "border-chart-4/50",
         status === "APPROVED" && "border-chart-1/50 bg-chart-1/5",
+        pub?.tone === "failed" && "border-destructive/60 bg-destructive/5",
         day.lock && "border-dashed border-chart-3/60",
         isToday && "ring-1 ring-primary",
         selecting && !selectable && "opacity-40",
@@ -396,8 +440,8 @@ function DayCell({
       )}
 
       {status && status !== "UNCHANGED" && (
-        <span className="mt-auto hidden text-[0.625rem] font-medium text-muted-foreground sm:block">
-          {STATUS_LABEL[status]}
+        <span className={cn("mt-auto hidden text-[0.625rem] font-medium sm:block", pub?.tone === "failed" ? "text-destructive" : "text-muted-foreground")}>
+          {pub?.label ?? STATUS_LABEL[status]}
         </span>
       )}
     </button>
@@ -409,6 +453,7 @@ function DayDetail({
   propertyId,
   limits,
   canApprove,
+  publishingOn,
   busy,
   onDecide,
   onLockChanged,
@@ -417,6 +462,7 @@ function DayDetail({
   propertyId: string;
   limits: { min: number | null; max: number | null };
   canApprove: boolean;
+  publishingOn: boolean;
   busy: boolean;
   onDecide: (body: DecisionBody, success: (n: number) => string) => Promise<boolean>;
   onLockChanged: () => void;
@@ -477,8 +523,29 @@ function DayDetail({
         <p className="text-xs text-muted-foreground">
           {rec.status === "APPROVED" ? "Approved" : "Rejected"} by {rec.decidedBy ?? "someone"} on {formatDateTime(rec.decidedAt)}
           {rec.status === "APPROVED" && rec.decidedPrice !== rec.recommendedPrice && ` (edited from ${formatINR(rec.recommendedPrice)})`}
-          {rec.status === "APPROVED" && !rec.published && ". Not published yet - publishing isn't switched on."}
+          {rec.status === "APPROVED" && !rec.published && (publishingOn
+            ? ". Not sent yet - it was approved before publishing was switched on; publish it from the Publishing tab."
+            : ". Not published - publishing isn't switched on.")}
         </p>
+      )}
+
+      {rec.publish.length > 0 && (
+        <section className="space-y-2 rounded-lg border border-border p-3 text-sm">
+          <h3 className="label-eyebrow">Publishing</h3>
+          <ul className="space-y-1">
+            {rec.publish.map((p) => (
+              <li key={p.channel} className="flex justify-between gap-3">
+                <span className="text-muted-foreground">{CHANNEL_NAME[p.channel] ?? p.channel}</span>
+                <span className={cn("font-medium", p.status === "FAILED" ? "text-destructive" : "text-foreground")}>
+                  {p.source === "UNDO" && p.status === "VERIFIED" ? "Restored" : PUBLISH_LABEL[p.status] ?? p.status}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {canApprove && rec.publish.some((p) => p.channel === "WEBSITE" && p.status === "VERIFIED" && p.source === "DYNAMIC") && (
+            <RestoreButton recommendationId={rec.id} onDone={onLockChanged} />
+          )}
+        </section>
       )}
 
       {canApprove && rec.status === "PENDING" && !day.booked && (
@@ -670,5 +737,37 @@ function LockControls({ day, propertyId, onChanged }: { day: PricingDay; propert
         {saving ? <Loader2 className="animate-spin" /> : <Lock />} Lock night
       </Button>
     </details>
+  );
+}
+
+/** Puts the website price for this night back to what it was before publishing. */
+function RestoreButton({ recommendationId, onDone }: { recommendationId: string; onDone: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [armed, setArmed] = useState(false);
+
+  async function restore() {
+    if (!armed) {
+      setArmed(true);
+      setTimeout(() => setArmed(false), 5000);
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await postJson("/api/admin/pricing/dynamic/publish", "POST", { action: "RESTORE", recommendationId });
+      toast.success(`Website price restored to ${formatINR(result.price)}`);
+      onDone();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Couldn't restore the price.");
+    } finally {
+      setBusy(false);
+      setArmed(false);
+    }
+  }
+
+  return (
+    <Button size="sm" variant={armed ? "default" : "outline"} disabled={busy} onClick={restore}>
+      {busy && <Loader2 className="animate-spin" />}
+      {armed ? "Tap again to restore" : "Restore previous website price"}
+    </Button>
   );
 }

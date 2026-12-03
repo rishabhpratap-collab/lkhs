@@ -1,5 +1,5 @@
 import "server-only";
-import type { DemandLevel, RecommendationStatus } from "@prisma/client";
+import type { ChannelCode, DemandLevel, PricePublishStatus, RecommendationStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { addDays, toISODate } from "@/lib/dates";
 import { HORIZON_DAYS } from "./config";
@@ -59,6 +59,8 @@ export type PricingDay = {
     decidedAt: string | null;
     /** Already sent (or queued) to a channel - undo no longer applies. */
     published: boolean;
+    /** Latest publishing state per channel for this recommendation. */
+    publish: { channel: ChannelCode; status: PricePublishStatus; source: string }[];
   } | null;
   lock: { id: string; price: number | null; reason: string | null } | null;
 };
@@ -93,7 +95,11 @@ export async function getPricingCalendar(propertyId: string) {
     db.priceRecommendation.findMany({
       where: { propertyId, date: { gte: asOf, lte: end }, status: { not: "SUPERSEDED" } },
       orderBy: { createdAt: "desc" },
-      include: { decidedBy: { select: { name: true } }, _count: { select: { history: true } } },
+      include: {
+        decidedBy: { select: { name: true } },
+        _count: { select: { history: true } },
+        history: { orderBy: { createdAt: "desc" }, select: { channel: true, publishStatus: true, source: true } },
+      },
     }),
     db.inventoryNight.findMany({
       where: { unit: { propertyId }, date: { gte: asOf, lte: end } },
@@ -142,6 +148,8 @@ export async function getPricingCalendar(propertyId: string) {
             decidedBy: r.decidedBy?.name ?? null,
             decidedAt: r.decidedAt?.toISOString() ?? null,
             published: r._count.history > 0,
+            publish: r.history.filter((h, i, all) => all.findIndex((x) => x.channel === h.channel) === i)
+              .map((h) => ({ channel: h.channel, status: h.publishStatus, source: h.source })),
           }
         : null,
       lock: lock ? { id: lock.id, price: lock.price === null ? null : Number(lock.price), reason: lock.reason } : null,

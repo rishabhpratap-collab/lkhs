@@ -242,14 +242,15 @@ async function priceAll(runId: string, asOf: Date, horizonEnd: Date, propertyIds
       summary.nights++;
 
       // Respect decisions people have made. An approval waiting to be
-      // published stands until it's published or undone; a rejected price
-      // isn't asked about again unless the recommendation changes.
+      // published stands until it's published or undone - unless the night
+      // has since been booked or locked, which wins. A rejected price isn't
+      // asked about again unless the recommendation changes.
       const prior = standing.get(`${property.id}:${date}`);
+      const waitingApproval = prior?.status === "APPROVED" && prior._count.history === 0;
+      const sameRejected = prior?.status === "REJECTED" && Number(prior.recommendedPrice) === result.recommendedPrice;
       if (
-        status === "PENDING" && prior && (
-          (prior.status === "APPROVED" && prior._count.history === 0) ||
-          (prior.status === "REJECTED" && Number(prior.recommendedPrice) === result.recommendedPrice)
-        )
+        (waitingApproval && (status === "PENDING" || status === "UNCHANGED")) ||
+        (sameRejected && status === "PENDING")
       ) {
         summary.held++;
         continue;
@@ -276,19 +277,24 @@ async function priceAll(runId: string, asOf: Date, horizonEnd: Date, propertyIds
     }
   }
 
+  // Every night that gets a new row has all its earlier rows marked
+  // SUPERSEDED in the same transaction, so a night always has exactly one
+  // standing recommendation. Held nights (above) are left alone. Superseded
+  // rows - including decided ones, whose decisions live on in PriceDecision -
+  // are kept as history, never deleted.
+  const datesByProperty = new Map<string, Date[]>();
+  for (const r of rows) {
+    const list = datesByProperty.get(r.propertyId) ?? [];
+    list.push(r.date as Date);
+    datesByProperty.set(r.propertyId, list);
+  }
   await db.$transaction([
-    // A fresh run replaces everything nobody has decided on - pending
-    // prices and the "no change / booked / locked" markers alike - so each
-    // night has one standing recommendation. Approved and rejected rows stay;
-    // superseded rows are kept as history, never deleted.
-    db.priceRecommendation.updateMany({
-      where: {
-        propertyId: { in: ids },
-        status: { in: ["PENDING", "UNCHANGED", "BOOKED", "LOCKED"] },
-        date: { gte: asOf, lte: horizonEnd },
-      },
-      data: { status: "SUPERSEDED" },
-    }),
+    ...[...datesByProperty.entries()].map(([propertyId, dates]) =>
+      db.priceRecommendation.updateMany({
+        where: { propertyId, date: { in: dates }, status: { not: "SUPERSEDED" } },
+        data: { status: "SUPERSEDED" },
+      }),
+    ),
     db.priceRecommendation.createMany({ data: rows }),
   ]);
 

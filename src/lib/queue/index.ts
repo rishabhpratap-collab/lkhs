@@ -36,6 +36,7 @@ export const QUEUE_NAMES = {
   reservationExpiry: "reservation-expiry",
   mailboxPoll: "mailbox-poll",
   pricingRecalc: "pricing-recalc",
+  pricePublish: "price-publish",
 } as const;
 
 export type ChannelSyncJob = {

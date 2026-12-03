@@ -6,6 +6,33 @@ import { PRICE_APPROVE_ROLES } from "@/lib/auth/roles";
 import {
   approveEdited, approveOrReject, DecisionError, MAX_BULK, undoDecision,
 } from "@/lib/pricing/dynamic/decisions";
+import { enabledPublishChannels } from "@/lib/pricing/dynamic/publishing/adapters";
+import { processDueJobs, queueApprovedPrices } from "@/lib/pricing/dynamic/publishing/publisher";
+
+/**
+ * Approved prices go straight into the publishing queue when publishing is
+ * switched on. The approval is already saved by now, so a hiccup here only
+ * delays publishing - the worker's sweep picks the queue up again.
+ */
+async function publishApproved(body: { action: string; recommendationIds?: string[]; recommendationId?: string; propertyId?: string }, actorId: string) {
+  if (enabledPublishChannels().length === 0) return { enabled: false };
+  try {
+    let propertyIds: string[];
+    if (body.propertyId) {
+      propertyIds = [body.propertyId];
+    } else {
+      const ids = body.recommendationIds ?? (body.recommendationId ? [body.recommendationId] : []);
+      const recs = await db.priceRecommendation.findMany({ where: { id: { in: ids } }, select: { propertyId: true } });
+      propertyIds = [...new Set(recs.map((r) => r.propertyId))];
+    }
+    const queued = await queueApprovedPrices({ propertyIds, actorId });
+    const processed = await processDueJobs();
+    return { enabled: true, queued: queued.nights, published: processed.published, failed: processed.failed + processed.retrying };
+  } catch (error) {
+    console.error("[pricing] publish after approval failed:", error);
+    return { enabled: true, error: "Approved, but publishing hit a problem - it will retry automatically." };
+  }
+}
 
 const ids = z
   .array(z.string().min(1))
@@ -89,7 +116,9 @@ export async function POST(request: Request) {
       });
     }
 
-    return NextResponse.json(result);
+    const approved = result.decided > 0 && body.action !== "REJECT" && body.action !== "UNDO";
+    const publishing = approved ? await publishApproved(body, user.id) : null;
+    return NextResponse.json({ ...result, publishing });
   } catch (error) {
     if (error instanceof DecisionError) {
       return NextResponse.json({ error: error.message }, { status: error.status });

@@ -8,7 +8,9 @@ import type { ChannelCode } from "@prisma/client";
 export type ChannelCalendarNight = {
   date: string; // YYYY-MM-DD
   available: boolean;
-  price: number;
+  /** Only an approved, published dynamic price - null means leave the
+   * channel's price for that night untouched. */
+  price: number | null;
 };
 
 export type ChannelSyncPayload = {
@@ -62,7 +64,7 @@ class AirbnbProvider implements OtaProvider {
             days: payload.calendar.map((night) => ({
               date: night.date,
               availability: night.available ? "available" : "unavailable",
-              price: night.price,
+              ...(night.price !== null ? { price: night.price } : {}),
             })),
           }),
           signal: AbortSignal.timeout(15_000),
